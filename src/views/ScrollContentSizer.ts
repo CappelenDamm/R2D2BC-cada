@@ -162,19 +162,19 @@ class ContentBinding {
     void this.doc.fonts?.ready.then(this.contentResize);
 
     this.mutationObserver = new MutationObserver((records) => {
-      const changes = records.filter(({ type, target, attributeName }) => {
-        const element = (
-          target.nodeType === 1 ? target : target.parentElement
-        ) as Element | null;
-        // The sizer writes the body's inline height constraints itself.
-        if (
-          type === "attributes" &&
-          target === this.body &&
-          attributeName === "style"
-        )
-          return false;
-        return !element?.closest(READER_OWNED);
-      });
+      const changes = records.filter(
+        ({ type, target, attributeName, oldValue }) => {
+          const element = (
+            target.nodeType === 1 ? target : target.parentElement
+          ) as Element | null;
+          if (
+            type === "attributes" &&
+            element?.getAttribute(attributeName!) === oldValue
+          )
+            return false;
+          return !element?.closest(READER_OWNED);
+        }
+      );
       if (changes.some(({ type }) => type !== "attributes")) {
         this.refreshConstraints();
       } else if (changes.length) {
@@ -187,7 +187,8 @@ class ContentBinding {
       childList: true,
       characterData: true,
       subtree: true,
-      attributeFilter: ["hidden", "class", "style"],
+      attributeFilter: ["hidden", "class", "style", "width", "height"],
+      attributeOldValue: true,
     });
     this.resizeObserver = new ResizeObserver(this.scheduleResize);
     if (iframe.parentElement) this.resizeObserver.observe(iframe.parentElement);
@@ -278,6 +279,8 @@ class ContentBinding {
     } else if (this.declared) {
       this.updateContentHeight(minHeight, this.declared);
     }
+    // Discard the sizer's own body style writes; later publication edits still count.
+    this.mutationObserver.takeRecords();
     if (this.declared) this.onSized();
   }
 

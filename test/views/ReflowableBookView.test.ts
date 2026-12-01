@@ -11,6 +11,7 @@ describe("scrolling content resize", () => {
   let notifyContentChange: (selector?: string, record?: object) => void;
   let resizeTargets: object[];
   let docFonts: EventTarget | undefined;
+  let observedAttributes: string[];
   let contentHeight: number;
 
   beforeEach(() => {
@@ -40,6 +41,7 @@ describe("scrolling content resize", () => {
               {
                 target: {
                   nodeType: 1,
+                  getAttribute: () => "new",
                   closest: (query: string) =>
                     selector && query.includes(selector) ? {} : null,
                 },
@@ -47,7 +49,12 @@ describe("scrolling content resize", () => {
               },
             ]);
         }
-        observe() {}
+        observe(_target: object, options: MutationObserverInit) {
+          observedAttributes = options.attributeFilter ?? [];
+        }
+        takeRecords() {
+          return [];
+        }
         disconnect() {}
       }
     );
@@ -292,10 +299,11 @@ describe("scrolling content resize", () => {
 
     notifyContentChange('[id^="R2_ID_"]');
     notifyContentChange('[role="doc-pagebreak"]');
+    // Reader modules rewrite unchanged inline styles, e.g. body position.
     notifyContentChange(undefined, {
       type: "attributes",
       attributeName: "style",
-      target: body,
+      oldValue: "new",
     });
     vi.runAllTimers();
     expect(measurements()).toBe(2);
@@ -309,6 +317,25 @@ describe("scrolling content resize", () => {
     vi.runAllTimers();
     expect(measurements()).toBe(2);
     expect(iframe.height).toBe("2112px");
+    // Image dimension attributes change height without another load event.
+    expect(observedAttributes).toEqual(
+      expect.arrayContaining(["width", "height"])
+    );
+
+    // Publication edits to the body's inline style also change its height.
+    Object.assign(body, {
+      getAttribute: () => "padding-bottom: 200px",
+      closest: () => null,
+    });
+    contentHeight = 2200;
+    notifyContentChange(undefined, {
+      type: "attributes",
+      attributeName: "style",
+      target: body,
+      oldValue: "",
+    });
+    vi.runAllTimers();
+    expect(iframe.height).toBe("2312px");
   });
 
   it("resizes once for each newly loaded font", () => {
