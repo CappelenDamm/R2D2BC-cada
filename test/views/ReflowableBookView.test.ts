@@ -8,29 +8,53 @@ vi.mock("../../src/utils/BrowserUtilities", () => ({
 
 describe("scrolling content resize", () => {
   let notifyResize: () => void;
-  let notifyContentChange: () => void;
+  let notifyContentChange: (selector?: string, record?: object) => void;
+  let resizeTargets: object[];
+  let docFonts: EventTarget | undefined;
+  let observedAttributes: string[];
   let contentHeight: number;
 
   beforeEach(() => {
     vi.useFakeTimers();
     contentHeight = 100;
+    resizeTargets = [];
+    docFonts = undefined;
     vi.stubGlobal(
       "ResizeObserver",
       class {
         constructor(callback: () => void) {
           notifyResize = callback;
         }
-        observe() {}
+        observe(target: object) {
+          resizeTargets.push(target);
+        }
         disconnect() {}
       }
     );
     vi.stubGlobal(
       "MutationObserver",
       class {
-        constructor(callback: () => void) {
-          notifyContentChange = callback;
+        constructor(callback: (records: object[]) => void) {
+          // The mutated element matches `selector` when it belongs to a reader overlay.
+          notifyContentChange = (selector?: string, record?: object) =>
+            callback([
+              {
+                target: {
+                  nodeType: 1,
+                  getAttribute: () => "new",
+                  closest: (query: string) =>
+                    selector && query.includes(selector) ? {} : null,
+                },
+                ...record,
+              },
+            ]);
         }
-        observe() {}
+        observe(_target: object, options: MutationObserverInit) {
+          observedAttributes = options.attributeFilter ?? [];
+        }
+        takeRecords() {
+          return [];
+        }
         disconnect() {}
       }
     );
@@ -142,6 +166,7 @@ describe("scrolling content resize", () => {
       },
       querySelector: (selector: string) =>
         selector === "html" ? html : selector === "body" ? body : null,
+      fonts: docFonts,
     });
     Object.assign(body, { ownerDocument: doc });
     const iframe = {
@@ -207,6 +232,17 @@ describe("scrolling content resize", () => {
     expect(iframe.height).toBe("828px");
   });
 
+  it("resizes after details animations without observing the publication body", () => {
+    // Body size depends on the iframe height through vh units and height media queries.
+    const { iframe, body } = setup();
+    expect(resizeTargets).not.toContain(body);
+
+    contentHeight = 1800;
+    body.dispatchEvent(new Event("transitionend"));
+    vi.runAllTimers();
+    expect(iframe.height).toBe("1912px");
+  });
+
   it("includes nested collapsed margins without retaining a stale root viewport height", () => {
     contentHeight = 1800.25;
     const { iframe, body } = setup({}, 16);
@@ -230,10 +266,10 @@ describe("scrolling content resize", () => {
   ])(
     "keeps chapter sizing stable with %s: %s",
     (property, value, collapsed) => {
-      const { iframe } = setup({ [property]: value });
+      const { iframe, body } = setup({ [property]: value });
       for (const height of [100, 1800, 100]) {
         contentHeight = height;
-        notifyResize();
+        body.dispatchEvent(new Event("transitionend"));
         vi.runAllTimers();
         expect(iframe.height).toBe(height === 1800 ? "1912px" : collapsed);
       }
@@ -241,14 +277,17 @@ describe("scrolling content resize", () => {
   );
 
   it("re-resolves body constraints after toggles and mutations but not plain resizes", () => {
-    const { body, bodyStyle } = setup({ "min-height": "100vh" });
+    const { iframe, body, bodyStyle } = setup({ "min-height": "100vh" });
     const measured = vi.spyOn(bodyStyle, "setProperty");
     const measurements = () =>
       measured.mock.calls.filter(([key]) => key === "display").length;
 
+    contentHeight = 1800;
     notifyResize();
     vi.runAllTimers();
     expect(measurements()).toBe(0);
+    // Re-measuring unchanged content can flip viewport-dependent publication CSS.
+    expect(iframe.height).toBe("940px");
 
     body.dispatchEvent(new Event("toggle"));
     vi.runAllTimers();
@@ -257,6 +296,103 @@ describe("scrolling content resize", () => {
     notifyContentChange();
     vi.runAllTimers();
     expect(measurements()).toBe(2);
+
+    notifyContentChange('[id^="R2_ID_"]');
+    notifyContentChange('[role="doc-pagebreak"]');
+    // Reader modules rewrite unchanged inline styles, e.g. body position.
+    notifyContentChange(undefined, {
+      type: "attributes",
+      attributeName: "style",
+      oldValue: "new",
+    });
+    vi.runAllTimers();
+    expect(measurements()).toBe(2);
+
+    // Showing hidden publication content resizes without re-resolving constraints.
+    contentHeight = 2000;
+    notifyContentChange(undefined, {
+      type: "attributes",
+      attributeName: "hidden",
+    });
+    vi.runAllTimers();
+    expect(measurements()).toBe(2);
+    expect(iframe.height).toBe("2112px");
+    // Image dimension attributes change height without another load event.
+    expect(observedAttributes).toEqual(
+      expect.arrayContaining(["width", "height"])
+    );
+
+    // Publication edits to the body's inline style also change its height.
+    Object.assign(body, {
+      getAttribute: () => "padding-bottom: 200px",
+      closest: () => null,
+    });
+    contentHeight = 2200;
+    notifyContentChange(undefined, {
+      type: "attributes",
+      attributeName: "style",
+      target: body,
+      oldValue: "",
+    });
+    vi.runAllTimers();
+    expect(iframe.height).toBe("2312px");
+  });
+
+  it("resizes once for each newly loaded font", () => {
+    docFonts = Object.assign(new EventTarget(), {
+      ready: new Promise(() => {}),
+    });
+    const { iframe } = setup();
+    const font = {};
+    const fontsLoaded = (fontfaces: object[]) => {
+      const event = Object.assign(new Event("loadingdone"), { fontfaces });
+      docFonts!.dispatchEvent(event);
+      vi.runAllTimers();
+    };
+
+    contentHeight = 1800;
+    fontsLoaded([font]);
+    expect(iframe.height).toBe("1912px");
+
+    // loadingdone also fires for layouts that load no new fonts.
+    contentHeight = 100;
+    fontsLoaded([font]);
+    fontsLoaded([]);
+    expect(iframe.height).toBe("1912px");
+  });
+
+  it("waits for running publication animations before re-resolving constraints", async () => {
+    const { iframe, body, bodyStyle } = setup({ "min-height": "100vh" });
+    const measured = vi.spyOn(bodyStyle, "setProperty");
+    const hidden = () =>
+      measured.mock.calls.filter(([key]) => key === "display").length;
+    let finish!: () => void;
+    const animation = {
+      playState: "running",
+      effect: { getComputedTiming: () => ({ endTime: 300 }) },
+      finished: new Promise<void>((resolve) => (finish = resolve)),
+    };
+    Object.assign(iframe.contentDocument!, {
+      getAnimations: () => [animation],
+    });
+
+    contentHeight = 1800;
+    body.dispatchEvent(new Event("toggle"));
+    vi.runAllTimers();
+    // Hiding the body would cancel the publication's details transition.
+    expect(hidden()).toBe(0);
+    expect(iframe.height).toBe("1912px");
+
+    animation.playState = "finished";
+    finish();
+    await vi.runAllTimersAsync();
+    expect(hidden()).toBe(1);
+
+    // Paused animations never finish on their own.
+    animation.playState = "paused";
+    body.dispatchEvent(new Event("toggle"));
+    vi.runAllTimers();
+    expect(hidden()).toBe(2);
   });
 
   it("fits fixed-height chapters after images load and content is appended", () => {
@@ -303,6 +439,7 @@ describe("scrolling content resize", () => {
       },
     });
     contentHeight = 3000;
+    notifyContentChange();
     let restored = false;
     const restoration = view.setSize().then(() => {
       view.goToProgression(0.5);
