@@ -8,14 +8,16 @@ vi.mock("../../src/utils/BrowserUtilities", () => ({
 
 describe("scrolling content resize", () => {
   let notifyResize: () => void;
-  let notifyContentChange: (selector?: string) => void;
+  let notifyContentChange: (selector?: string, record?: object) => void;
   let resizeTargets: object[];
+  let docFonts: EventTarget | undefined;
   let contentHeight: number;
 
   beforeEach(() => {
     vi.useFakeTimers();
     contentHeight = 100;
     resizeTargets = [];
+    docFonts = undefined;
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -33,7 +35,7 @@ describe("scrolling content resize", () => {
       class {
         constructor(callback: (records: object[]) => void) {
           // The mutated element matches `selector` when it belongs to a reader overlay.
-          notifyContentChange = (selector?: string) =>
+          notifyContentChange = (selector?: string, record?: object) =>
             callback([
               {
                 target: {
@@ -41,6 +43,7 @@ describe("scrolling content resize", () => {
                   closest: (query: string) =>
                     selector && query.includes(selector) ? {} : null,
                 },
+                ...record,
               },
             ]);
         }
@@ -156,6 +159,7 @@ describe("scrolling content resize", () => {
       },
       querySelector: (selector: string) =>
         selector === "html" ? html : selector === "body" ? body : null,
+      fonts: docFonts,
     });
     Object.assign(body, { ownerDocument: doc });
     const iframe = {
@@ -288,8 +292,46 @@ describe("scrolling content resize", () => {
 
     notifyContentChange('[id^="R2_ID_"]');
     notifyContentChange('[role="doc-pagebreak"]');
+    notifyContentChange(undefined, {
+      type: "attributes",
+      attributeName: "style",
+      target: body,
+    });
     vi.runAllTimers();
     expect(measurements()).toBe(2);
+
+    // Showing hidden publication content resizes without re-resolving constraints.
+    contentHeight = 2000;
+    notifyContentChange(undefined, {
+      type: "attributes",
+      attributeName: "hidden",
+    });
+    vi.runAllTimers();
+    expect(measurements()).toBe(2);
+    expect(iframe.height).toBe("2112px");
+  });
+
+  it("resizes once for each newly loaded font", () => {
+    docFonts = Object.assign(new EventTarget(), {
+      ready: new Promise(() => {}),
+    });
+    const { iframe } = setup();
+    const font = {};
+    const fontsLoaded = (fontfaces: object[]) => {
+      const event = Object.assign(new Event("loadingdone"), { fontfaces });
+      docFonts!.dispatchEvent(event);
+      vi.runAllTimers();
+    };
+
+    contentHeight = 1800;
+    fontsLoaded([font]);
+    expect(iframe.height).toBe("1912px");
+
+    // loadingdone also fires for layouts that load no new fonts.
+    contentHeight = 100;
+    fontsLoaded([font]);
+    fontsLoaded([]);
+    expect(iframe.height).toBe("1912px");
   });
 
   it("waits for running publication animations before re-resolving constraints", async () => {
@@ -318,6 +360,12 @@ describe("scrolling content resize", () => {
     finish();
     await vi.runAllTimersAsync();
     expect(hidden()).toBe(1);
+
+    // Paused animations never finish on their own.
+    animation.playState = "paused";
+    body.dispatchEvent(new Event("toggle"));
+    vi.runAllTimers();
+    expect(hidden()).toBe(2);
   });
 
   it("fits fixed-height chapters after images load and content is appended", () => {

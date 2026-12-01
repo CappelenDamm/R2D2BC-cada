@@ -127,6 +127,7 @@ class ContentBinding {
   private constraintViewport: ContentHeightViewport | undefined;
   private contentChanged = true;
   private constraintsStale = false;
+  private readonly loadedFonts = new Set<FontFace>();
 
   constructor(
     private readonly iframe: HTMLIFrameElement,
@@ -148,24 +149,45 @@ class ContentBinding {
       [this.body, "animationend", this.contentResize],
       [this.body, "animationcancel", this.contentResize],
     ];
+    if (this.doc.fonts) {
+      this.listeners.push([
+        this.doc.fonts,
+        "loadingdone",
+        this.refreshOnFontLoad,
+      ]);
+    }
     for (const [target, type, listener] of this.listeners) {
       target.addEventListener(type, listener, { capture: true });
     }
     void this.doc.fonts?.ready.then(this.contentResize);
 
     this.mutationObserver = new MutationObserver((records) => {
-      const publicationChanged = records.some(({ target }) => {
+      const changes = records.filter(({ type, target, attributeName }) => {
         const element = (
           target.nodeType === 1 ? target : target.parentElement
         ) as Element | null;
+        // The sizer writes the body's inline height constraints itself.
+        if (
+          type === "attributes" &&
+          target === this.body &&
+          attributeName === "style"
+        )
+          return false;
         return !element?.closest(READER_OWNED);
       });
-      if (publicationChanged) this.refreshConstraints();
+      if (changes.some(({ type }) => type !== "attributes")) {
+        this.refreshConstraints();
+      } else if (changes.length) {
+        // Showing or hiding content changes its height; reader classes such as
+        // media overlay highlights change often, so skip re-resolving constraints.
+        this.contentResize();
+      }
     });
     this.mutationObserver.observe(this.body, {
       childList: true,
       characterData: true,
       subtree: true,
+      attributeFilter: ["hidden", "class", "style"],
     });
     this.resizeObserver = new ResizeObserver(this.scheduleResize);
     if (iframe.parentElement) this.resizeObserver.observe(iframe.parentElement);
@@ -184,6 +206,16 @@ class ContentBinding {
   // observers skip the helper's own style writes, so these are publication changes.
   private readonly refreshConstraints = () => {
     this.constraintsStale = true;
+    this.contentResize();
+  };
+
+  // Late font loads (e.g. fonts only used inside opened details) change text height;
+  // loadingdone also fires without new faces, which must not trigger a re-measure.
+  private readonly refreshOnFontLoad = (event: Event) => {
+    const fonts = (event as FontFaceSetLoadEvent).fontfaces ?? [];
+    const newFonts = fonts.filter((font) => !this.loadedFonts.has(font));
+    if (!newFonts.length) return;
+    for (const font of newFonts) this.loadedFonts.add(font);
     this.contentResize();
   };
 
@@ -254,8 +286,9 @@ class ContentBinding {
     // Without previous constraints there is nothing to size with in the meantime.
     if (!this.declared) return false;
     const animations = (this.doc.getAnimations?.() ?? []).filter(
+      // Paused animations never finish on their own.
       (animation) =>
-        animation.playState !== "finished" &&
+        animation.playState === "running" &&
         Number.isFinite(animation.effect?.getComputedTiming().endTime)
     );
     if (!animations.length) return false;
