@@ -36,176 +36,247 @@ interface ContentHeightViewport {
   styles: string;
 }
 
+// Overlay modules redraw their containers and temporarily fill page-break
+// markers after every layout change; re-measuring for those only forces reflows.
+const READER_OWNED =
+  '[id^="R2_ID_"], [role="doc-pagebreak"], [*|type~="pagebreak"]';
+
+function saveStyle(
+  style: CSSStyleDeclaration,
+  property: string
+): SavedHeightStyle {
+  return {
+    style,
+    property,
+    value: style.getPropertyValue(property),
+    priority: style.getPropertyPriority(property),
+  };
+}
+
+function restoreHeightStyle({
+  style,
+  property,
+  value,
+  priority,
+}: SavedHeightStyle): void {
+  if (value) {
+    style.setProperty(property, value, priority);
+  } else {
+    style.removeProperty(property);
+  }
+}
+
 /** Fork-specific scroll sizing, independent of book navigation and overlays. */
 export default class ScrollContentSizer {
-  private _contentResizeObserver: ResizeObserver | undefined;
-  private _contentMutationObserver: MutationObserver | undefined;
-  private _contentResizeBody: HTMLElement | undefined;
-  private _contentResizeHandler: (() => void) | undefined;
-  private _contentHeightRefreshHandler: (() => void) | undefined;
-  private _contentToggleHandler: (() => void) | undefined;
-  private _contentHeightStyles: SavedHeightStyle[] = [];
-  private _contentResizeWaiters = new Set<() => void>();
+  private binding: ContentBinding | undefined;
+  private waiters = new Set<() => void>();
 
   constructor(private readonly getViewportHeight: () => number) {}
 
   whenSized(): Promise<void> {
-    if (!this._contentResizeBody) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      this._contentResizeWaiters.add(resolve);
-    });
-  }
-
-  private finishContentResize(): void {
-    for (const resolve of this._contentResizeWaiters) resolve();
-    this._contentResizeWaiters.clear();
+    if (!this.binding) return Promise.resolve();
+    return new Promise<void>((resolve) => this.waiters.add(resolve));
   }
 
   /** Removes resize listeners and restores publication styles. */
   unbind(): void {
-    this._contentResizeObserver?.disconnect();
-    this._contentMutationObserver?.disconnect();
-    if (this._contentHeightRefreshHandler) {
-      this._contentResizeBody?.ownerDocument.removeEventListener(
-        "load",
-        this._contentHeightRefreshHandler,
-        { capture: true }
-      );
-    }
-    if (this._contentToggleHandler) {
-      this._contentResizeBody?.removeEventListener(
-        "toggle",
-        this._contentToggleHandler,
-        { capture: true }
-      );
-    }
-    this._contentResizeObserver = undefined;
-    this._contentMutationObserver = undefined;
-    this._contentResizeBody = undefined;
-    this._contentResizeHandler = undefined;
-    this._contentToggleHandler = undefined;
-    this._contentHeightRefreshHandler = undefined;
-    for (const savedStyle of this._contentHeightStyles) {
-      this.restoreHeightStyle(savedStyle);
-    }
-    this._contentHeightStyles = [];
-    this.finishContentResize();
+    this.binding?.dispose();
+    this.binding = undefined;
+    this.finishResize();
   }
 
   bind(iframe: HTMLIFrameElement | undefined): void {
-    const doc = iframe?.contentDocument;
-    const body = doc?.body;
-    const win = iframe?.contentWindow;
-    if (!doc || !body || !iframe || !win) return;
+    const body = iframe?.contentDocument?.body;
+    if (!iframe || !body || !iframe.contentWindow) return;
 
     // Do not re-bind if the same body is already being observed.
-    if (this._contentResizeBody === body) {
-      this._contentResizeHandler?.();
+    if (this.binding?.body === body) {
+      this.binding.scheduleResize();
       return;
     }
 
     this.unbind();
+    this.binding = new ContentBinding(iframe, this.getViewportHeight, () =>
+      this.finishResize()
+    );
+  }
 
-    const bodyConstraints = this.prepareContentHeightStyles(doc);
-    let declared: string[] | undefined;
-    let constraintViewport: ContentHeightViewport | undefined;
-    let _resizeObserver: ResizeObserver | undefined;
-    const debouncedResize = debounce(() => {
-      // Ignore pending callbacks after the observer has been unbound/replaced.
-      if (this._contentResizeObserver !== _resizeObserver) return;
-      // Defer writes to avoid re-triggering the same ResizeObserver cycle.
-      requestAnimationFrame(() => {
-        if (this._contentResizeObserver !== _resizeObserver) return;
-        const minHeight = this.getViewportHeight();
-        const viewport: ContentHeightViewport = {
-          height: minHeight,
-          width: iframe.clientWidth,
-          styles: doc.documentElement.style.cssText,
-        };
-        const measureConstraints =
-          !declared ||
-          constraintViewport?.height !== viewport.height ||
-          constraintViewport?.width !== viewport.width ||
-          constraintViewport?.styles !== viewport.styles;
-        const scrollContainer = iframe.parentElement;
-        const scrollPosition =
-          measureConstraints && scrollContainer
-            ? {
-                top: scrollContainer.scrollTop,
-                left: scrollContainer.scrollLeft,
-              }
-            : undefined;
-        if (measureConstraints) {
-          declared = this.resolveBodyHeightConstraints(
-            iframe,
-            bodyConstraints,
-            viewport
-          );
-          constraintViewport = viewport;
-        }
-        if (!declared) return;
-        this.updateContentHeight(iframe, minHeight, bodyConstraints, declared);
-        if (scrollContainer && scrollPosition) {
-          scrollContainer.scrollTop = scrollPosition.top;
-          scrollContainer.scrollLeft = scrollPosition.left;
-        }
-        this.finishContentResize();
+  private finishResize(): void {
+    for (const resolve of this.waiters) resolve();
+    this.waiters.clear();
+  }
+}
+
+/** Sizes one bound chapter document to its content. */
+class ContentBinding {
+  readonly body: HTMLElement;
+  private readonly doc: Document;
+  private readonly savedStyles: SavedHeightStyle[] = [];
+  private readonly bodyConstraints: BodyHeightConstraint[];
+  private readonly resizeObserver: ResizeObserver;
+  private readonly mutationObserver: MutationObserver;
+  private readonly listeners: Array<
+    [EventTarget, string, (event: Event) => void]
+  >;
+  private readonly debouncedResize = debounce(
+    () => requestAnimationFrame(() => this.resize()),
+    20
+  );
+  private disposed = false;
+  private declared: string[] | undefined;
+  private constraintViewport: ContentHeightViewport | undefined;
+  private contentChanged = true;
+  private constraintsStale = false;
+
+  constructor(
+    private readonly iframe: HTMLIFrameElement,
+    private readonly getViewportHeight: () => number,
+    private readonly onSized: () => void
+  ) {
+    this.doc = iframe.contentDocument!;
+    this.body = this.doc.body;
+    this.bodyConstraints = this.prepareContentHeightStyles();
+
+    // Content changes are signalled by events rather than by observing body size:
+    // the iframe height is the publication's viewport, so vh units and height
+    // media queries would otherwise resize the body after every height change.
+    this.listeners = [
+      [this.doc, "load", this.refreshOnLoad],
+      [this.body, "toggle", this.refreshConstraints],
+      [this.body, "transitionend", this.contentResize],
+      [this.body, "transitioncancel", this.contentResize],
+      [this.body, "animationend", this.contentResize],
+      [this.body, "animationcancel", this.contentResize],
+    ];
+    for (const [target, type, listener] of this.listeners) {
+      target.addEventListener(type, listener, { capture: true });
+    }
+    void this.doc.fonts?.ready.then(this.contentResize);
+
+    this.mutationObserver = new MutationObserver((records) => {
+      const publicationChanged = records.some(({ target }) => {
+        const element = (
+          target.nodeType === 1 ? target : target.parentElement
+        ) as Element | null;
+        return !element?.closest(READER_OWNED);
       });
-    }, 20);
-    // debounce throws when called with differing `this` (observer, sizer, undefined).
-    const scheduleResize = () => debouncedResize();
-    _resizeObserver = new ResizeObserver(scheduleResize);
-    this._contentResizeObserver = _resizeObserver;
-    this._contentResizeHandler = scheduleResize;
-    this._contentHeightRefreshHandler = (event?: Event) => {
-      const target = event?.target as Element | null;
-      if (
-        !target?.localName ||
-        target.localName === "link" ||
-        target.localName === "style"
-      ) {
-        declared = undefined;
-      }
-      scheduleResize();
-    };
-    doc.addEventListener("load", this._contentHeightRefreshHandler, {
-      capture: true,
+      if (publicationChanged) this.refreshConstraints();
     });
-    // Content changes can flip selectors like body:has(details[open]); the
-    // observers skip the helper's own style writes, so these are publication changes.
-    const refreshConstraints = () => {
-      declared = undefined;
-      scheduleResize();
-    };
-    body.addEventListener("toggle", refreshConstraints, { capture: true });
-    this._contentToggleHandler = refreshConstraints;
-    this._contentMutationObserver = new MutationObserver(refreshConstraints);
-    this._contentMutationObserver.observe(body, {
+    this.mutationObserver.observe(this.body, {
       childList: true,
       characterData: true,
       subtree: true,
     });
-    _resizeObserver.observe(body, { box: "border-box" });
-    if (iframe.parentElement) _resizeObserver.observe(iframe.parentElement);
-    this._contentResizeBody = body;
-    this._contentResizeHandler();
+    this.resizeObserver = new ResizeObserver(this.scheduleResize);
+    if (iframe.parentElement) this.resizeObserver.observe(iframe.parentElement);
+    this.scheduleResize();
+  }
+
+  // debounce throws when called with differing `this` (observer, sizer, undefined).
+  readonly scheduleResize = () => this.debouncedResize();
+
+  private readonly contentResize = () => {
+    this.contentChanged = true;
+    this.scheduleResize();
+  };
+
+  // Content changes can flip selectors like body:has(details[open]); the
+  // observers skip the helper's own style writes, so these are publication changes.
+  private readonly refreshConstraints = () => {
+    this.constraintsStale = true;
+    this.contentResize();
+  };
+
+  private readonly refreshOnLoad = (event: Event) => {
+    const target = event.target as Element | null;
+    if (
+      !target?.localName ||
+      target.localName === "link" ||
+      target.localName === "style"
+    ) {
+      this.constraintsStale = true;
+    }
+    this.contentResize();
+  };
+
+  dispose(): void {
+    this.disposed = true;
+    this.debouncedResize.clear();
+    this.resizeObserver.disconnect();
+    this.mutationObserver.disconnect();
+    for (const [target, type, listener] of this.listeners) {
+      target.removeEventListener(type, listener, { capture: true });
+    }
+    for (const savedStyle of this.savedStyles) restoreHeightStyle(savedStyle);
+  }
+
+  private resize(): void {
+    if (this.disposed) return;
+    const minHeight = this.getViewportHeight();
+    const viewport: ContentHeightViewport = {
+      height: minHeight,
+      width: this.iframe.clientWidth,
+      styles: this.doc.documentElement.style.cssText,
+    };
+    const constraintsOutdated =
+      !this.declared ||
+      this.constraintsStale ||
+      this.constraintViewport?.height !== viewport.height ||
+      this.constraintViewport?.width !== viewport.width ||
+      this.constraintViewport?.styles !== viewport.styles;
+    // Re-measuring unchanged content can flip viewport-dependent publication CSS.
+    if (!constraintsOutdated && !this.contentChanged) {
+      this.onSized();
+      return;
+    }
+    this.contentChanged = false;
+
+    if (constraintsOutdated && !this.waitForAnimations()) {
+      const scrollContainer = this.iframe.parentElement;
+      const top = scrollContainer?.scrollTop;
+      const left = scrollContainer?.scrollLeft;
+      this.declared = this.resolveBodyHeightConstraints(viewport);
+      this.constraintViewport = viewport;
+      this.constraintsStale = false;
+      if (this.declared) this.updateContentHeight(minHeight, this.declared);
+      if (scrollContainer) {
+        scrollContainer.scrollTop = top!;
+        scrollContainer.scrollLeft = left!;
+      }
+    } else if (this.declared) {
+      this.updateContentHeight(minHeight, this.declared);
+    }
+    if (this.declared) this.onSized();
+  }
+
+  /** Defers resolving constraints while finite publication animations run. */
+  private waitForAnimations(): boolean {
+    // Without previous constraints there is nothing to size with in the meantime.
+    if (!this.declared) return false;
+    const animations = (this.doc.getAnimations?.() ?? []).filter(
+      (animation) =>
+        animation.playState !== "finished" &&
+        Number.isFinite(animation.effect?.getComputedTiming().endTime)
+    );
+    if (!animations.length) return false;
+    // Resolving constraints hides the body, which cancels publication
+    // transitions such as details animations.
+    void Promise.allSettled(
+      animations.map((animation) => animation.finished)
+    ).then(this.contentResize);
+    return true;
   }
 
   /** Saves publication height styles and makes the root intrinsically sized. */
-  private prepareContentHeightStyles(doc: Document): BodyHeightConstraint[] {
+  private prepareContentHeightStyles(): BodyHeightConstraint[] {
     // Keep the root intrinsic without suppressing the publication's body styles.
-    const rootStyle = doc.documentElement.style;
+    const rootStyle = this.doc.documentElement.style;
     for (const [property, value] of [
       ["height", "auto"],
       ["min-height", "0"],
       ["max-height", "none"],
     ]) {
-      this._contentHeightStyles.push({
-        style: rootStyle,
-        property,
-        value: rootStyle.getPropertyValue(property),
-        priority: rootStyle.getPropertyPriority(property),
-      });
+      this.savedStyles.push(saveStyle(rootStyle, property));
       rootStyle.setProperty(property, value, "important");
     }
 
@@ -214,53 +285,32 @@ export default class ScrollContentSizer {
       "min-height",
       "max-height",
     ].map((property) => ({
-      style: doc.body.style,
-      property,
-      value: doc.body.style.getPropertyValue(property),
-      priority: doc.body.style.getPropertyPriority(property),
+      ...saveStyle(this.body.style, property),
       applied: undefined,
     }));
-    this._contentHeightStyles.push(...bodyConstraints);
+    this.savedStyles.push(...bodyConstraints);
     return bodyConstraints;
-  }
-
-  private restoreHeightStyle(
-    savedStyle: SavedHeightStyle,
-    style = savedStyle.style
-  ): void {
-    const { property, value, priority } = savedStyle;
-    if (value) {
-      style.setProperty(property, value, priority);
-    } else {
-      style.removeProperty(property);
-    }
   }
 
   /** Resolves body constraints against the reader viewport before content sizing. */
   private resolveBodyHeightConstraints(
-    iframe: HTMLIFrameElement,
-    bodyConstraints: BodyHeightConstraint[],
     viewport: ContentHeightViewport
   ): string[] | undefined {
+    const { iframe, bodyConstraints } = this;
     const doc = iframe.contentDocument;
     const win = iframe.contentWindow;
     if (!doc?.body || !win) return;
 
     for (const constraint of bodyConstraints) {
       if (constraint.applied === undefined) continue;
-      this.restoreHeightStyle(constraint);
+      restoreHeightStyle(constraint);
       constraint.applied = undefined;
     }
     const temporaryStyles = [
-      { style: iframe.style, property: "height" },
-      { style: doc.documentElement.style, property: "height" },
-      { style: doc.body.style, property: "display" },
-    ].map(({ style, property }) => ({
-      style,
-      property,
-      value: style.getPropertyValue(property),
-      priority: style.getPropertyPriority(property),
-    }));
+      saveStyle(iframe.style, "height"),
+      saveStyle(doc.documentElement.style, "height"),
+      saveStyle(doc.body.style, "display"),
+    ];
     let declared: string[];
     // Measure before painting, then restore the live chapter's styles.
     // Hiding the body distinguishes declared auto from its used pixel height.
@@ -298,7 +348,7 @@ export default class ScrollContentSizer {
       }
     } finally {
       for (const savedStyle of temporaryStyles) {
-        this.restoreHeightStyle(savedStyle);
+        restoreHeightStyle(savedStyle);
       }
       iframe.getBoundingClientRect();
     }
@@ -318,12 +368,8 @@ export default class ScrollContentSizer {
   }
 
   /** Fills unconstrained short content and fits the iframe to rendered content. */
-  private updateContentHeight(
-    iframe: HTMLIFrameElement,
-    minHeight: number,
-    bodyConstraints: BodyHeightConstraint[],
-    declared: string[]
-  ): void {
+  private updateContentHeight(minHeight: number, declared: string[]): void {
+    const { iframe, bodyConstraints } = this;
     const doc = iframe.contentDocument;
     const win = iframe.contentWindow;
     if (!doc?.body || !win) return;
