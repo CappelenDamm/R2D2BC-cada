@@ -11,7 +11,7 @@ describe("scrolling content resize", () => {
   let notifyContentChange: (selector?: string, record?: object) => void;
   let resizeTargets: object[];
   let docFonts: EventTarget | undefined;
-  let observedAttributes: string[];
+  let mutationOptions: MutationObserverInit;
   let contentHeight: number;
 
   beforeEach(() => {
@@ -50,7 +50,7 @@ describe("scrolling content resize", () => {
             ]);
         }
         observe(_target: object, options: MutationObserverInit) {
-          observedAttributes = options.attributeFilter ?? [];
+          mutationOptions = options;
         }
         takeRecords() {
           return [];
@@ -317,11 +317,6 @@ describe("scrolling content resize", () => {
     vi.runAllTimers();
     expect(measurements()).toBe(2);
     expect(iframe.height).toBe("2112px");
-    // Image dimension attributes change height without another load event.
-    expect(observedAttributes).toEqual(
-      expect.arrayContaining(["width", "height"])
-    );
-
     // Publication edits to the body's inline style also change its height.
     Object.assign(body, {
       getAttribute: () => "padding-bottom: 200px",
@@ -359,6 +354,32 @@ describe("scrolling content resize", () => {
     fontsLoaded([font]);
     fontsLoaded([]);
     expect(iframe.height).toBe("1912px");
+  });
+
+  it("resizes after arbitrary publication attribute changes", () => {
+    const { iframe } = setup();
+    expect(mutationOptions).toMatchObject({
+      attributes: true,
+      attributeOldValue: true,
+    });
+    expect(mutationOptions.attributeFilter).toBeUndefined();
+
+    contentHeight = 2600;
+    notifyContentChange(undefined, {
+      type: "attributes",
+      attributeName: "data-expanded",
+    });
+    vi.runAllTimers();
+    expect(iframe.height).toBe("2712px");
+  });
+
+  it("ignores literal epub:type page-break marker mutations", () => {
+    const { iframe } = setup();
+
+    contentHeight = 1800;
+    notifyContentChange('[epub\\:type~="pagebreak"]');
+    vi.runAllTimers();
+    expect(iframe.height).toBe("828px");
   });
 
   it("waits for running publication animations before re-resolving constraints", async () => {

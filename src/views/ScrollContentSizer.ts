@@ -39,7 +39,8 @@ interface ContentHeightViewport {
 // Overlay modules redraw their containers and temporarily fill page-break
 // markers after every layout change; re-measuring for those only forces reflows.
 const READER_OWNED =
-  '[id^="R2_ID_"], [role="doc-pagebreak"], [*|type~="pagebreak"]';
+  '[id^="R2_ID_"], [role="doc-pagebreak"], ' +
+  '[*|type~="pagebreak"], [epub\\:type~="pagebreak"]';
 
 function saveStyle(
   style: CSSStyleDeclaration,
@@ -187,7 +188,7 @@ class ContentBinding {
       childList: true,
       characterData: true,
       subtree: true,
-      attributeFilter: ["hidden", "class", "style", "width", "height"],
+      attributes: true,
       attributeOldValue: true,
     });
     this.resizeObserver = new ResizeObserver(this.scheduleResize);
