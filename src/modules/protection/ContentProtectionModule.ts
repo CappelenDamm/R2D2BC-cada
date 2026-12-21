@@ -26,7 +26,6 @@ import {
 } from "../../utils/EventHandler";
 import debounce from "debounce";
 import { delay } from "../../utils";
-import { addListener, launch } from "devtools-detector";
 import log from "loglevel";
 import { getCurrentSelectionInfo } from "../highlight/renderer/iframe/selection";
 import { uniqueCssSelector } from "../highlight/renderer/common/cssselector2";
@@ -106,6 +105,8 @@ export class ContentProtectionModule implements ReaderModule {
   private static async startInspectorProtection(
     config: Partial<ContentProtectionModuleConfig>
   ): Promise<void> {
+    // The detector attempts dynamic code evaluation during import.
+    const { addListener, launch } = await import("devtools-detector");
     const onInspectorOpened = (isOpen): void => {
       if (isOpen) {
         if (config.clearOnInspect) {

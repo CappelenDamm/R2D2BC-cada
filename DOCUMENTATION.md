@@ -738,6 +738,8 @@ SMIL-based read-along. Synchronizes audio playback with text highlighting. Used 
 
 Copy protection, text selection control, and content obfuscation. Can disable copy/paste, prevent screenshots (CSS), and control clipboard access.
 
+Leave `protection.detectInspect` unset or `false` on pages that disallow `unsafe-eval`. The optional inspector detector is loaded only when enabled and attempts dynamic code evaluation during initialization. Other content protection settings do not load it.
+
 ### PageBreakModule
 
 **Flag:** `enablePageBreaks: true`
